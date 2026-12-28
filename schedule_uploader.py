@@ -1,3 +1,11 @@
+# Downloads Network Rail's daily schedule, selects services running today for
+# the TOCs configured in .env, and resolves STP schedule precedence. It upserts
+# schedules into Neon by train_uid, setting line_id when origin and destination
+# TIPLOCs match a line, and stores the origin departure and destination arrival
+# times.
+# It also removes stale schedules for configured TOCs and their dependent
+# current-position rows.
+
 import base64
 import gzip
 import io
@@ -35,15 +43,19 @@ UPSERT_SQL = """
         toc_code,
         origin_tiploc,
         termination_tiploc,
-        line_id
+        line_id,
+        scheduled_departure_time,
+        scheduled_arrival_time
     )
-    VALUES (%s, %s, %s, %s, %s, %s)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
     ON CONFLICT (train_uid) DO UPDATE SET
         headcode = EXCLUDED.headcode,
         toc_code = EXCLUDED.toc_code,
         origin_tiploc = EXCLUDED.origin_tiploc,
         termination_tiploc = EXCLUDED.termination_tiploc,
-        line_id = EXCLUDED.line_id
+        line_id = EXCLUDED.line_id,
+        scheduled_departure_time = EXCLUDED.scheduled_departure_time,
+        scheduled_arrival_time = EXCLUDED.scheduled_arrival_time
 """
 LINE_IDS_SQL = """
     SELECT origin_tiploc, termination_tiploc, MIN(id)
@@ -78,6 +90,15 @@ def schedule_segment(schedule):
     return segment
 
 
+def schedule_atoc_code(schedule):
+    segment = schedule_segment(schedule)
+    return (
+        schedule.get("atoc_code")
+        or segment.get("atoc_code")
+        or ""
+    ).strip().upper()
+
+
 def schedule_runs_on(schedule, service_date):
     try:
         start = date.fromisoformat(schedule["schedule_start_date"][:10])
@@ -94,18 +115,45 @@ def schedule_runs_on(schedule, service_date):
     )
 
 
+def normalize_schedule_time(value):
+    if value is None or value == "":
+        return None
+
+    value = str(value).strip().upper()
+    if value.endswith("H"):
+        value = value[:-1]
+    if len(value) not in (3, 4) or not value.isdigit():
+        raise ValueError(f"Invalid scheduled time: {value!r}")
+
+    value = value.zfill(4)
+    hour, minute = int(value[:2]), int(value[2:])
+    if hour > 24 or minute > 59 or (hour == 24 and minute != 0):
+        raise ValueError(f"Invalid scheduled time: {value!r}")
+    return f"{hour:02d}:{minute:02d}"
+
+
 def schedule_to_row(schedule):
     segment = schedule_segment(schedule)
     locations = segment.get("schedule_location") or []
     origin_tiploc = None
     termination_tiploc = None
+    scheduled_departure_time = None
+    scheduled_arrival_time = None
 
     for location in locations:
         location_type = location.get("location_type")
         if location_type == "LO" and origin_tiploc is None:
             origin_tiploc = location.get("tiploc_code")
+            scheduled_departure_time = normalize_schedule_time(
+                location.get("departure")
+                or location.get("scheduled_departure_time")
+            )
         elif location_type == "LT":
             termination_tiploc = location.get("tiploc_code")
+            scheduled_arrival_time = normalize_schedule_time(
+                location.get("arrival")
+                or location.get("scheduled_arrival_time")
+            )
 
     return (
         schedule.get("CIF_train_uid"),
@@ -114,13 +162,11 @@ def schedule_to_row(schedule):
             or segment.get("CIF_headcode")
             or ""
         ).strip(),
-        (
-            schedule.get("atoc_code")
-            or segment.get("atoc_code")
-            or ""
-        ).strip().upper(),
+        schedule_atoc_code(schedule),
         origin_tiploc,
         termination_tiploc,
+        scheduled_departure_time,
+        scheduled_arrival_time,
     )
 
 
@@ -164,6 +210,8 @@ def fetch_schedule_rows(
                         continue
                     schedule = payload.get("JsonScheduleV1")
                     if not isinstance(schedule, dict):
+                        continue
+                    if schedule_atoc_code(schedule) not in included_tocs:
                         continue
                     if not schedule_runs_on(schedule, service_date):
                         continue
@@ -318,7 +366,12 @@ def sync_schedule_rows(connection_string, rows, included_tocs):
                 for origin_tiploc, termination_tiploc, line_id in cursor.fetchall()
             }
             rows_with_line_ids = [
-                (*row, line_ids.get((row[3], row[4])))
+                (
+                    *row[:5],
+                    line_ids.get((row[3], row[4])),
+                    row[5],
+                    row[6],
+                )
                 for row in rows
             ]
 

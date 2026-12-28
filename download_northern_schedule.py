@@ -22,9 +22,8 @@ SCHEDULE_URL = (
     "https://publicdatafeeds.networkrail.co.uk/ntrod/"
     "CifFileAuthenticate?type=CIF_ALL_FULL_DAILY&day=toc-full"
 )
-NORTHERN_ATOC_CODE = "NT"
 OUTPUT_DIR = BASE_DIR / "data"
-OUTPUT_FILE = OUTPUT_DIR / "northern_schedule.csv"
+OUTPUT_FILE = OUTPUT_DIR / "network_rail_schedule.csv"
 STP_RANK = {"P": 1, "N": 2, "O": 2, "C": 3}
 
 CSV_COLUMNS = [
@@ -133,7 +132,7 @@ def schedule_rows(schedule):
     return rows
 
 
-def download_northern_schedule(username, password, service_date=None):
+def download_network_rail_schedule(username, password, service_date=None):
     service_date = service_date or date.today()
     token = base64.b64encode(
         f"{username}:{password}".encode("utf-8")
@@ -171,17 +170,7 @@ def download_northern_schedule(username, password, service_date=None):
 
                     train_uid = schedule.get("CIF_train_uid")
                     rank = STP_RANK.get(schedule.get("CIF_stp_indicator"), 0)
-                    segment = schedule_segment(schedule)
-                    atoc_code = (
-                        schedule.get("atoc_code")
-                        or segment.get("atoc_code")
-                        or ""
-                    ).strip().upper()
-                    if (
-                        not train_uid
-                        or not rank
-                        or atoc_code != NORTHERN_ATOC_CODE
-                    ):
+                    if not train_uid or not rank:
                         continue
 
                     previous = winning_schedules.get(train_uid)
@@ -203,7 +192,7 @@ def download_northern_schedule(username, password, service_date=None):
         writer.writerows(rows)
 
     logging.info(
-        "Saved %s Northern schedule locations for %s to %s",
+        "Saved %s Network Rail schedule locations for %s to %s",
         len(rows),
         service_date,
         OUTPUT_FILE,
@@ -214,7 +203,7 @@ def main():
     if not USERNAME or not PASSWORD:
         raise ValueError("Set NR_USERNAME and NR_PASSWORD in your .env file")
 
-    download_northern_schedule(USERNAME, PASSWORD)
+    download_network_rail_schedule(USERNAME, PASSWORD)
 
 
 if __name__ == "__main__":
