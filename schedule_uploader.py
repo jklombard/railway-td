@@ -3,8 +3,7 @@
 # schedules into Neon by train_uid, setting line_id when origin and destination
 # TIPLOCs match a line, and stores the origin departure and destination arrival
 # times.
-# It also removes stale schedules for configured TOCs and their dependent
-# current-position rows.
+# It also removes stale schedules for configured TOCs.
 
 import base64
 import gzip
@@ -63,13 +62,6 @@ LINE_IDS_SQL = """
     WHERE origin_tiploc IS NOT NULL
       AND termination_tiploc IS NOT NULL
     GROUP BY origin_tiploc, termination_tiploc
-"""
-DELETE_STALE_POSITIONS_SQL = """
-    DELETE FROM public.current_train_position AS cp
-    USING public.schedule AS s
-    WHERE cp.train_uid = s.train_uid
-      AND UPPER(s.toc_code) = ANY(%s)
-      AND s.train_uid <> ALL(%s)
 """
 DELETE_STALE_SCHEDULES_SQL = """
     DELETE FROM public.schedule
@@ -379,12 +371,10 @@ def sync_schedule_rows(connection_string, rows, included_tocs):
 
             train_uids = [row[0] for row in rows]
             toc_codes = sorted(included_tocs)
-            cursor.execute(DELETE_STALE_POSITIONS_SQL, (toc_codes, train_uids))
-            deleted_positions = cursor.rowcount
             cursor.execute(DELETE_STALE_SCHEDULES_SQL, (toc_codes, train_uids))
             deleted_schedules = cursor.rowcount
 
-    return deleted_positions, deleted_schedules
+    return deleted_schedules
 
 
 def main():
@@ -398,18 +388,17 @@ def main():
         NETWORK_RAIL_PASSWORD,
         TOCS,
     )
-    deleted_positions, deleted_schedules = sync_schedule_rows(
+    deleted_schedules = sync_schedule_rows(
         DATABASE_CONNECTION,
         rows,
         TOCS,
     )
     logging.info(
         "Synchronized %s schedules for TOCs: %s; deleted %s stale schedules "
-        "and %s dependent positions",
+        "from public.schedule",
         len(rows),
         ", ".join(sorted(TOCS)),
         deleted_schedules,
-        deleted_positions,
     )
 
 
