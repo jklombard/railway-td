@@ -1,8 +1,7 @@
 # Downloads Network Rail's daily schedule, selects services running today for
 # the TOCs configured in .env, and resolves STP schedule precedence. It upserts
-# schedules into Neon by train_uid, setting line_id when origin and destination
-# TIPLOCs match a line, and stores the origin departure and destination arrival
-# times.
+# schedules into Neon by train_uid, mapping each origin/termination TIPLOC pair
+# through routes to a line, and storing the scheduled endpoint times.
 # It also removes stale schedules for configured TOCs.
 
 import base64
@@ -44,9 +43,10 @@ UPSERT_SQL = """
         termination_tiploc,
         line_id,
         scheduled_departure_time,
-        scheduled_arrival_time
+        scheduled_arrival_time,
+        train_service_code
     )
-    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
     ON CONFLICT (train_uid) DO UPDATE SET
         headcode = EXCLUDED.headcode,
         toc_code = EXCLUDED.toc_code,
@@ -54,14 +54,16 @@ UPSERT_SQL = """
         termination_tiploc = EXCLUDED.termination_tiploc,
         line_id = EXCLUDED.line_id,
         scheduled_departure_time = EXCLUDED.scheduled_departure_time,
-        scheduled_arrival_time = EXCLUDED.scheduled_arrival_time
+        scheduled_arrival_time = EXCLUDED.scheduled_arrival_time,
+        train_service_code = EXCLUDED.train_service_code
 """
-LINE_IDS_SQL = """
-    SELECT origin_tiploc, termination_tiploc, MIN(id)
-    FROM public.lines
+ROUTE_LINE_IDS_SQL = """
+    SELECT origin_tiploc, terminal_tiploc, MIN(line_id)
+    FROM public.routes
     WHERE origin_tiploc IS NOT NULL
-      AND termination_tiploc IS NOT NULL
-    GROUP BY origin_tiploc, termination_tiploc
+      AND terminal_tiploc IS NOT NULL
+      AND line_id IS NOT NULL
+    GROUP BY origin_tiploc, terminal_tiploc
 """
 DELETE_STALE_SCHEDULES_SQL = """
     DELETE FROM public.schedule
@@ -159,6 +161,7 @@ def schedule_to_row(schedule):
         termination_tiploc,
         scheduled_departure_time,
         scheduled_arrival_time,
+        segment.get("CIF_train_service_code"),
     )
 
 
@@ -352,17 +355,18 @@ def sync_schedule_rows(connection_string, rows, included_tocs):
     conninfo = parse_database_connection_string(connection_string)
     with psycopg.connect(conninfo) as connection:
         with connection.cursor() as cursor:
-            cursor.execute(LINE_IDS_SQL)
-            line_ids = {
-                (origin_tiploc, termination_tiploc): line_id
-                for origin_tiploc, termination_tiploc, line_id in cursor.fetchall()
+            cursor.execute(ROUTE_LINE_IDS_SQL)
+            route_line_ids = {
+                (origin_tiploc, terminal_tiploc): line_id
+                for origin_tiploc, terminal_tiploc, line_id in cursor.fetchall()
             }
             rows_with_line_ids = [
                 (
                     *row[:5],
-                    line_ids.get((row[3], row[4])),
+                    route_line_ids.get((row[3], row[4])),
                     row[5],
                     row[6],
+                    row[7],
                 )
                 for row in rows
             ]
